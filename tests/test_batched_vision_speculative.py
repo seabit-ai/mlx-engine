@@ -285,8 +285,8 @@ class _DFlashModel(_Model):
             out.logits = mx.zeros((b, n, 16))
         return out
 
-    def rollback_speculative_cache(self, cache, gdn_states, accepted, block_size):
-        self.rollbacks.append((accepted, block_size, len(gdn_states)))
+    def rollback_speculative_cache(self, cache, transaction, accepted, block_size):
+        self.rollbacks.append((accepted, block_size, transaction.active))
         return accepted
 
 
@@ -312,20 +312,20 @@ def test_a_dflash_round_drafts_from_the_context_verifies_in_one_forward_and_keep
     assert draft.calls == ["reset", ("draft", 5, (1, 3, H), 4)]         # the drafter saw the 3-token prompt tail
     verify = [c for c in model.calls if len(c["input_ids"][0]) > 1]
     assert verify == [{"input_ids": [[5, 7, 8, 9]], "capture": [0]}]     # bonus + drafts, captured layers requested
-    assert model.rollbacks == [(2, 4, 0)]                                # two drafts accepted: roll the block's tail back
+    assert model.rollbacks == [(2, 4, True)]                             # two drafts accepted: the open block keeps bonus + 2
     assert batch._hidden.shape == (1, 3, H)                              # the accepted part of the block, for the next round
     assert batch._bonus == [4] and batch._pending == [False]
     assert draft.speculative_total_accepted == 2 and draft.speculative_total_drafted == 3
     assert batch._rows[0].tokens == [1, 5, 7, 8, 4] and batch._rows[0].num_tokens == 4
 
 
-def test_a_dflash_round_that_accepts_everything_does_not_roll_back():
+def test_a_dflash_round_that_accepts_everything_still_closes_the_cache_transaction():
     draft = _DFlashDraft([[7, 8, 9]])
     model = _DFlashModel([[7, 8, 9, 3]])
     batch = _dflash_batch(model, draft)
     responses = batch.next()
     assert [r.token for r in responses] == [5, 7, 8, 9, 3]
-    assert model.rollbacks == [] and batch._hidden.shape == (1, 4, H)
+    assert model.rollbacks == [(3, 4, True)] and batch._hidden.shape == (1, 4, H)
 
 
 def test_a_plain_tick_appends_the_fed_token_to_a_dflash_context():

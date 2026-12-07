@@ -119,7 +119,7 @@ class _Target:
         logits = mx.array([rows])
         return SimpleNamespace(logits=logits, hidden_states=[logits])
 
-    def rollback_speculative_cache(self, cache, gdn_states, accepted, block_size):
+    def rollback_speculative_cache(self, cache, transaction, accepted, block_size):
         accepted = accepted[0] if isinstance(accepted, list) else accepted   # mtp rounds pass one per row
         del self.fed[len(self.fed) - (block_size - 1 - accepted):]
 

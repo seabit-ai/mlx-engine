@@ -25,7 +25,7 @@ from mlx_vlm.speculative.common import _dflash_block_total, _record_speculative_
 from mlx_vlm.speculative.dflash import _PositionedDraftSampler, _dflash_next_block_size, _sample_dflash_target_walk
 from mlx_vlm.speculative.drafters import load_drafter, validate_drafter_compatibility
 
-from mlx_engine.model_kit.patches.qwen3_5 import GdnVerifyRecorder, mark_gdn_convs_for_verify_recording
+from mlx_vlm.speculative.cache_state import start_speculative_cache
 
 from mlx_engine.model_kit.batched_vision.batch_generator import (
     GenerationBatch,
@@ -157,7 +157,7 @@ def _cache_positions(prompt_cache: list[Any], rows: int) -> list[int]:
 @dataclass
 class _Verify:
     hidden: mx.array                    # what the drafter drafts from next: last layer (mtp) or captured layers (dflash)
-    gdn_states: Any
+    transaction: Any                    # the caches' open speculative block: commit a prefix, or abort
     target_tokens: Optional[mx.array]   # greedy rows: the target's own choice at every block position
     logits: Optional[mx.array] = None   # sampling rows (dflash): the block's logits
 
@@ -165,14 +165,11 @@ class _Verify:
 def _verify_block(lm: Any, verify_input: mx.array, prompt_cache: list[Any], rope_deltas: Any,
                   greedy: bool, drafter: Optional[Drafter] = None) -> _Verify:
     """The target's forward over [bonus, drafts...] as ONE plain batched pass, the way the plain
-    decode step calls it (same RoPE deltas), returning the last-layer hidden and the
-    linear-attention inputs the rollback needs. Not mlx-vlm 0.6.16's exact verifier: that one
-    works token by token (109 ms for 8 tokens against ~47, SPD-012) to be bit-exact; this pass
-    is greedy-correct up to floating-point tie-breaking (owner, 2026-09-24). Greedy targets come
-    from the fused argmax, like mlx-vlm's own loop."""
-    if not getattr(lm, "_lmk_gdn_convs_marked", False):
-        mark_gdn_convs_for_verify_recording(lm)
-        lm._lmk_gdn_convs_marked = True
+    decode step calls it (same RoPE deltas), inside a cache transaction the caller must commit
+    (`_keep`) or abort. Not mlx-vlm's exact verifier (`speculative_verify=True`): that one works
+    token by token to be bit-exact (109 ms for 8 tokens against ~47 in 0.6.16, SPD-012); this
+    pass is greedy-correct up to floating-point tie-breaking (owner, 2026-09-24). Greedy targets
+    come from the fused argmax, like mlx-vlm's own loop."""
     dflash = drafter is not None and drafter.is_dflash
     if dflash:
         # the drafter wants a few layers' states for every block position, and the walk needs logits
@@ -181,15 +178,34 @@ def _verify_block(lm: Any, verify_input: mx.array, prompt_cache: list[Any], rope
         kwargs = dict(cache=prompt_cache, capture_layer_ids=[], return_hidden=True, skip_logits=True)
     if rope_deltas is not None:
         kwargs["rope_deltas"] = rope_deltas
-    with GdnVerifyRecorder() as recorder:
+    # mlx-vlm 0.8: the caches record the block themselves (recurrent states per position, conv
+    # windows, KV positions) once a transaction is open; the plain forward needs no hooks
+    transaction = start_speculative_cache(prompt_cache, verify_input.shape[1])
+    try:
         out = lm(verify_input, **kwargs)
+    except BaseException:
+        transaction.abort()
+        raise
     if dflash:
         hidden = drafter.hidden_from(out)
         target = mx.argmax(out.logits, axis=-1).astype(TOKEN_DTYPE) if greedy else None
-        return _Verify(hidden=hidden, gdn_states=recorder.states(), target_tokens=target, logits=out.logits)
+        return _Verify(hidden=hidden, transaction=transaction, target_tokens=target, logits=out.logits)
     hidden = out.hidden_states[-1]
     target = lm.speculative_argmax_from_hidden(hidden) if greedy else None
-    return _Verify(hidden=hidden, gdn_states=recorder.states(), target_tokens=target)
+    return _Verify(hidden=hidden, transaction=transaction, target_tokens=target)
+
+
+def _keep(lm: Any, prompt_cache: list[Any], verify: _Verify, accepted: Any, block_size: int) -> None:
+    """Closes the round's transaction keeping the bonus and `accepted` drafts per row. Always
+    called, full acceptance included: an open transaction leaves the caches recording."""
+    with mx.stream(generation_stream):
+        lm.rollback_speculative_cache(prompt_cache, verify.transaction, accepted, block_size)
+
+
+def _abort(verify: _Verify) -> None:
+    abort = getattr(verify.transaction, "abort", None)
+    if callable(abort):
+        abort()
 
 
 def _processed_walk(
@@ -297,53 +313,55 @@ def speculative_round(
     all_greedy = all(getattr(sampler, "greedy", False) for sampler in samplers) and not any(processors)
     with mx.stream(generation_stream):
         verify = _verify_block(lm, verify_input, prompt_cache, rope_deltas, all_greedy)
-    hidden_full = verify.hidden  # [rows, block_size, H]
+    try:
+        hidden_full = verify.hidden  # [rows, block_size, H]
 
-    if verify.target_tokens is not None:
-        _, walked_rows = _mtp._speculative_walk_batch(draft_tokens, verify.target_tokens, budgets)
-    else:
-        walked_rows = [None] * rows
-    draft_lists = draft_tokens.tolist() if any(processors) else None
-    for i in range(rows):
-        if processors[i]:
-            def logits_at(j: int, i: int = i) -> mx.array:
-                with mx.stream(generation_stream):
-                    logits = lm.speculative_logits_from_hidden(hidden_full[i : i + 1, j : j + 1, :])
-                return logits.reshape(1, -1)
-            _, walked_rows[i] = _processed_walk(
-                logits_at, bonus[i], draft_lists[i], histories[i], processors[i], samplers[i], budgets[i],
-                emitted[i] if emitted else 0, stop,
-            )
-        elif walked_rows[i] is None:
-            _, walked = _mtp._speculative_walk_batch_deferred_greedy(
-                lm,
-                hidden_full[i : i + 1],
-                draft_tokens[i : i + 1],
-                samplers[i],
-                [budgets[i]],
-                row_ids=[0],
-                base_positions=[emitted[i] if emitted else 0],
-            )
-            walked_rows[i] = walked[0]
+        if verify.target_tokens is not None:
+            _, walked_rows = _mtp._speculative_walk_batch(draft_tokens, verify.target_tokens, budgets)
+        else:
+            walked_rows = [None] * rows
+        draft_lists = draft_tokens.tolist() if any(processors) else None
+        for i in range(rows):
+            if processors[i]:
+                def logits_at(j: int, i: int = i) -> mx.array:
+                    with mx.stream(generation_stream):
+                        logits = lm.speculative_logits_from_hidden(hidden_full[i : i + 1, j : j + 1, :])
+                    return logits.reshape(1, -1)
+                _, walked_rows[i] = _processed_walk(
+                    logits_at, bonus[i], draft_lists[i], histories[i], processors[i], samplers[i], budgets[i],
+                    emitted[i] if emitted else 0, stop,
+                )
+            elif walked_rows[i] is None:
+                _, walked = _mtp._speculative_walk_batch_deferred_greedy(
+                    lm,
+                    hidden_full[i : i + 1],
+                    draft_tokens[i : i + 1],
+                    samplers[i],
+                    [budgets[i]],
+                    row_ids=[0],
+                    base_positions=[emitted[i] if emitted else 0],
+                )
+                walked_rows[i] = walked[0]
 
-    new_tokens: list[list[int]] = []
-    finish: list[Optional[str]] = []
-    for i in range(rows):
-        tokens, reason = truncate(i, walked_rows[i])
-        if not tokens:
-            raise RuntimeError("a speculative round produced no token for a row")
-        new_tokens.append(tokens)
-        finish.append(reason)
-    # The last new token is the next bonus: it stays out of the cache, like the
-    # token decode-ahead keeps pending. Everything before it was verified.
-    accepted = [len(tokens) - 1 for tokens in new_tokens]
-    _record_speculative_round(drafter.model, sum(accepted) / rows, block_size - 1)
-    drafter.model.accept_verified_tokens_batch(
-        hidden_full, draft_tokens, accepted, new_tokens, samplers[0], TOKEN_DTYPE, greedy=True
-    )
-    if any(a < block_size - 1 for a in accepted):
-        with mx.stream(generation_stream):
-            lm.rollback_speculative_cache(prompt_cache, verify.gdn_states, accepted, block_size)
+        new_tokens: list[list[int]] = []
+        finish: list[Optional[str]] = []
+        for i in range(rows):
+            tokens, reason = truncate(i, walked_rows[i])
+            if not tokens:
+                raise RuntimeError("a speculative round produced no token for a row")
+            new_tokens.append(tokens)
+            finish.append(reason)
+        # The last new token is the next bonus: it stays out of the cache, like the
+        # token decode-ahead keeps pending. Everything before it was verified.
+        accepted = [len(tokens) - 1 for tokens in new_tokens]
+        _record_speculative_round(drafter.model, sum(accepted) / rows, block_size - 1)
+        drafter.model.accept_verified_tokens_batch(
+            hidden_full, draft_tokens, accepted, new_tokens, samplers[0], TOKEN_DTYPE, greedy=True
+        )
+        _keep(lm, prompt_cache, verify, accepted, block_size)
+    except BaseException:
+        _abort(verify)  # no-op once the transaction is closed
+        raise
     if rows == 1:
         next_hidden = hidden_full[:, accepted[0] : accepted[0] + 1, :]
     else:
@@ -387,24 +405,26 @@ def dflash_round(
     verify_input = mx.concatenate([mx.array([[bonus]], dtype=TOKEN_DTYPE), draft_tokens.astype(TOKEN_DTYPE)], axis=1)
     with mx.stream(generation_stream):
         verify = _verify_block(lm, verify_input, prompt_cache, rope_deltas, greedy, drafter=drafter)
-    if processors:
-        accepted, new_tokens = _processed_walk(
-            lambda j: verify.logits[:, j, :], bonus, draft_tokens.reshape(-1).tolist(), history, processors,
-            sampler, budget, emitted, stop)
-    elif greedy:
-        accepted, new_tokens = _speculative_walk(draft_tokens, verify.target_tokens, budget)
-    else:
-        accepted_list, new_tokens_list = _sample_dflash_target_walk(
-            verify.logits, draft_tokens, sampler, [budget], row_ids=[0], base_positions=[emitted])
-        accepted, new_tokens = accepted_list[0], list(new_tokens_list[0])
-    _record_speculative_round(drafter.model, accepted, block_size - 1)
-    cut, reason = truncate(0, [int(t) for t in new_tokens])
-    # the cache keeps the bonus and every emitted token but the last, like speculative_round; drafts the
-    # target accepted past a stop token or the budget were fed but are not emitted
-    kept = len(cut) - 1
-    if kept < block_size - 1:
-        with mx.stream(generation_stream):
-            lm.rollback_speculative_cache(prompt_cache, verify.gdn_states, kept, block_size)
+    try:
+        if processors:
+            accepted, new_tokens = _processed_walk(
+                lambda j: verify.logits[:, j, :], bonus, draft_tokens.reshape(-1).tolist(), history, processors,
+                sampler, budget, emitted, stop)
+        elif greedy:
+            accepted, new_tokens = _speculative_walk(draft_tokens, verify.target_tokens, budget)
+        else:
+            accepted_list, new_tokens_list = _sample_dflash_target_walk(
+                verify.logits, draft_tokens, sampler, [budget], row_ids=[0], base_positions=[emitted])
+            accepted, new_tokens = accepted_list[0], list(new_tokens_list[0])
+        _record_speculative_round(drafter.model, accepted, block_size - 1)
+        cut, reason = truncate(0, [int(t) for t in new_tokens])
+        # the cache keeps the bonus and every emitted token but the last, like speculative_round; drafts the
+        # target accepted past a stop token or the budget were fed but are not emitted
+        kept = len(cut) - 1
+        _keep(lm, prompt_cache, verify, kept, block_size)
+    except BaseException:
+        _abort(verify)
+        raise
     return RoundResult(new_tokens=[cut], finish=[reason], hidden=verify.hidden[:, : kept + 1, :], accepted=[kept])
 
 
