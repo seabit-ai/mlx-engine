@@ -17,6 +17,7 @@ from mlx_engine.model_kit.batched_vision.prompt_cache.types import (
     RECORD_KIND_ROTATING_DELTA,
 )
 from mlx_engine.model_kit.batched_vision.prompt_cache.records import (
+    record_cache_state,
     record_kind_for_prompt_cache,
 )
 from mlx.utils import tree_flatten
@@ -119,14 +120,19 @@ def _estimate_layer_cache_bytes(cache: Any, max_kv_size: int) -> int:
 
 
 def _scaled_kv_bytes(cache: Any, target_token_count: int) -> int:
-    keys, values = cache.state
-    key_arrays = tuple(keys) if isinstance(keys, (tuple, list)) else (keys,)
-    value_arrays = tuple(values) if isinstance(values, (tuple, list)) else (values,)
-    observed_token_count = int(key_arrays[0].shape[2])
+    # A quantized cache's state is (keys, values), each a tuple of arrays; a QSA
+    # cache's is a flat tuple of arrays. Either way the first array's axis 2 is tokens.
+    state = record_cache_state(cache)
+    arrays = tuple(
+        array
+        for part in state
+        for array in (part if isinstance(part, (tuple, list)) else (part,))
+    )
+    observed_token_count = int(arrays[0].shape[2])
     if observed_token_count <= 0:
         return 0
 
-    observed_bytes = sum(_array_nbytes(array) for array in key_arrays + value_arrays)
+    observed_bytes = sum(_array_nbytes(array) for array in arrays)
     # The final budget should never be smaller than the cache shape we observed.
     target_token_count = max(target_token_count, observed_token_count)
     return (

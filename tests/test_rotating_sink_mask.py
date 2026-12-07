@@ -147,9 +147,9 @@ def test_patch_list_leaves_other_caches_alone():
 def _semantic_checks(cache_cls):
     """The full mask semantics, run against both libraries' RotatingKVCache.
 
-    mlx-vlm ships a byte-identical buggy make_mask; the mlx-lm side has its
-    own dedicated tests above, these prove the patch covers the vlm copy
-    with the same guarantees."""
+    The mlx-lm side has its own dedicated tests above; these prove the patch
+    gives the vlm copy the same guarantees (mlx-vlm fixed its own make_mask
+    between 0.6.16 and 0.8.3, see the last assertion)."""
     cache = apply_rotating_sink_mask_patch(cache_cls(MAX_SIZE, KEEP))
     cache.update_and_fetch(*_kv(MAX_SIZE))  # fill, slicing starts
     mask = cache.make_mask(CHUNK)
@@ -161,11 +161,13 @@ def _semantic_checks(cache_cls):
     # the buffer's sink slots survive the sliced chunk
     assert bool((cache.keys[0, 0, :KEEP, :] ==
                  mx.arange(KEEP * 4, dtype=mx.float32).reshape(KEEP, 4)).all())
-    # and unpatched upstream drops the sinks here (the bug, pinned)
+    # mlx-vlm d3effe6 (0.8.3) shows the sinks without the patch; at 2b31570 (0.6.16)
+    # it dropped them. Pinned the fixed way round: if this fails, the library
+    # regressed and the patch is load-bearing for the vlm copy again.
     raw = cache_cls(MAX_SIZE, KEEP)
     raw.update_and_fetch(*_kv(MAX_SIZE))
     raw_mask = _materialize(raw.make_mask(CHUNK), CHUNK, MAX_SIZE)
-    assert not bool(raw_mask[:, :KEEP].all())
+    assert bool(raw_mask[:, :KEEP].all())
 
 
 def test_semantics_on_mlx_vlm_copy():

@@ -3,6 +3,7 @@
 import pytest
 
 import mlx.core as mx
+from mlx.utils import tree_flatten
 from mlx_lm.generate import generate_step
 from mlx_lm.models.cache import ArraysCache, BatchKVCache, KVCache, make_prompt_cache
 from mlx_lm.models.qwen3_5 import Model, ModelArgs
@@ -180,100 +181,94 @@ def test_vlm_qwen3_5_attention_text_fast_path_uses_qwen3_next(monkeypatch):
     assert calls == [("qwen3_next", self_obj, "x", "mask", "cache")]
 
 
-def test_vlm_qwen3_5_attention_left_padded_decode_uses_original_vlm(monkeypatch):
-    calls = []
-
-    def fake_qwen3_next_call(*args, **kwargs):
-        raise AssertionError("Qwen3Next fast path should not be used")
-
-    def fake_original_call(
-        self,
-        x,
-        mask=None,
-        cache=None,
-        position_ids=None,
-        position_embeddings=None,
-        **kwargs,
-    ):
-        calls.append((self, x, mask, cache, position_ids, position_embeddings, kwargs))
-        return "left-padded-decode"
-
-    self_obj = object()
-    monkeypatch.setattr(Qwen3NextAttention, "__call__", fake_qwen3_next_call)
-    monkeypatch.setattr(
-        qwen3_5_patches,
-        "OriginalVlmQwen3_5AttentionCall",
-        fake_original_call,
+def make_vlm_text_config():
+    return vlm_qwen3_5_language.TextConfig.from_dict(
+        {
+            **QWEN3_5_TEXT_CONFIG,
+            "rope_parameters": {
+                "type": "default",
+                "mrope_section": [6, 5, 5],
+                "rope_theta": 1000.0,
+                "partial_rotary_factor": 0.5,
+            },
+        }
     )
 
-    result = qwen3_5_patches._patched_vlm_qwen3_5_attention_call(
-        self_obj,
-        "x",
-        mask="left_padded_decode",
-        cache="cache",
+
+def test_qwen3_5_vision_addon_mrope_attention_matches_upstream_yarn():
+    """The add-on's MRoPE attention must apply YaRN scaling like mlx-vlm."""
+    mx.random.seed(0)
+    rope_parameters = {
+        "type": "yarn",
+        "mrope_section": [6, 5, 5],
+        "rope_theta": 1000.0,
+        "partial_rotary_factor": 0.5,
+        "factor": 4.0,
+        "original_max_position_embeddings": 256,
+    }
+    layer = make_model(
+        num_hidden_layers=1,
+        full_attention_interval=1,
+        rope_parameters=dict(rope_parameters),
+    ).language_model.model.layers[0]
+    config = vlm_qwen3_5_language.TextConfig.from_dict(
+        {
+            **QWEN3_5_TEXT_CONFIG,
+            "full_attention_interval": 1,
+            "rope_parameters": dict(rope_parameters),
+        }
+    )
+    reference_layer = vlm_qwen3_5_language.Qwen3_5DecoderLayer(config, layer_idx=0)
+    reference_layer.load_weights(tree_flatten(layer.parameters()))
+    assert not layer.is_linear and not reference_layer.is_linear
+
+    inputs = mx.random.normal((1, 4, config.hidden_size))
+    # Positions past original_max_position_embeddings, where YaRN matters.
+    position_ids = mx.broadcast_to(mx.arange(600, 604), (3, 1, 4))
+    actual = layer(inputs, cache=KVCache(), position_ids=position_ids)
+    expected = reference_layer(inputs, cache=KVCache(), position_ids=position_ids)
+    mx.eval(actual, expected)
+    assert mx.allclose(actual, expected, rtol=1e-4, atol=1e-4).item(), (
+        f"YaRN MRoPE mismatch (max diff {max_abs_diff(actual, expected):.6g})"
     )
 
-    assert result == "left-padded-decode"
-    assert calls == [
-        (
-            self_obj,
-            "x",
-            "left_padded_decode",
-            "cache",
-            None,
-            None,
-            {},
-        )
-    ]
 
+@pytest.mark.parametrize(
+    "case", ["position_ids", "position_embeddings", "left_padded_decode"]
+)
+def test_vlm_qwen3_5_attention_fallback_matches_upstream(case):
+    mx.random.seed(0)
+    config = make_vlm_text_config()
+    layer = vlm_qwen3_5_language.Qwen3_5Attention(config)
+    inputs = mx.random.normal((1, 1, config.hidden_size))
+    position_ids = mx.zeros((3, 1, 1), dtype=mx.int32)
+    patched_cache = KVCache()
+    reference_cache = KVCache()
+    if case == "left_padded_decode":
+        patched_cache = BatchKVCache([1])
+        reference_cache = BatchKVCache([1])
+        prefill = mx.random.normal((1, 3, config.hidden_size))
+        prefill_positions = mx.broadcast_to(mx.arange(3), (3, 1, 3))
+        for cache in (patched_cache, reference_cache):
+            qwen3_5_patches.OriginalVlmQwen3_5AttentionCall(
+                layer,
+                prefill,
+                mask="causal",
+                cache=cache,
+                position_ids=prefill_positions,
+            )
+        kwargs = {"mask": "left_padded_decode"}
+    elif case == "position_embeddings":
+        kwargs = {"position_embeddings": layer.rotary_emb(inputs, position_ids)}
+    else:
+        kwargs = {"position_ids": position_ids}
 
-def test_vlm_qwen3_5_attention_position_embeddings_uses_original_vlm(monkeypatch):
-    calls = []
-    position_embeddings = ("cos", "sin")
-
-    def fake_qwen3_next_call(*args, **kwargs):
-        raise AssertionError("Qwen3Next fast path should not be used")
-
-    def fake_original_call(
-        self,
-        x,
-        mask=None,
-        cache=None,
-        position_ids=None,
-        position_embeddings=None,
-        **kwargs,
-    ):
-        calls.append((self, x, mask, cache, position_ids, position_embeddings, kwargs))
-        return "position-embeddings"
-
-    self_obj = object()
-    monkeypatch.setattr(Qwen3NextAttention, "__call__", fake_qwen3_next_call)
-    monkeypatch.setattr(
-        qwen3_5_patches,
-        "OriginalVlmQwen3_5AttentionCall",
-        fake_original_call,
+    actual = layer(inputs, cache=patched_cache, **kwargs)
+    expected = qwen3_5_patches.OriginalVlmQwen3_5AttentionCall(
+        layer, inputs, cache=reference_cache, **kwargs
     )
-
-    result = qwen3_5_patches._patched_vlm_qwen3_5_attention_call(
-        self_obj,
-        "x",
-        mask="mask",
-        cache="cache",
-        position_embeddings=position_embeddings,
-    )
-
-    assert result == "position-embeddings"
-    assert calls == [
-        (
-            self_obj,
-            "x",
-            "mask",
-            "cache",
-            None,
-            position_embeddings,
-            {},
-        )
-    ]
+    mx.eval(actual, expected)
+    assert max_abs_diff(actual, expected) == 0.0
 
 
 class _FakeVlmGatedDeltaNet:
@@ -345,89 +340,78 @@ def test_vlm_qwen3_5_gated_delta_fast_path_skips_upstream_decode_conv(monkeypatc
     assert calls[0][1]["use_kernel"] is True
 
 
-@pytest.mark.parametrize(
-    "seq_len, kwargs",
-    [
-        (1, {}),                          # no cache: nothing for the fast path to reuse
-        (2, {"cache": [None, None]}),     # more than one token (prefill, a verify block)
-    ],
-)
-def test_vlm_qwen3_5_gated_delta_special_cases_use_original_vlm(
-    monkeypatch,
-    seq_len,
-    kwargs,
+@pytest.mark.parametrize("case", ["prefill", "uncached", "ragged_decode"])
+def test_vlm_qwen3_5_gated_delta_fallback_matches_upstream(case):
+    mx.random.seed(0)
+    config = make_vlm_text_config()
+    layer = vlm_qwen3_5_language.Qwen3_5GatedDeltaNet(config)
+    layer.eval()
+    sequence_length = 3 if case == "prefill" else 1
+    inputs = mx.random.normal((1, sequence_length, config.hidden_size))
+    patched_cache = None
+    reference_cache = None
+    if case != "uncached":
+        left_padding = [0] if case == "ragged_decode" else None
+        patched_cache = vlm_qwen3_5_language.ArraysCache(2, left_padding=left_padding)
+        reference_cache = vlm_qwen3_5_language.ArraysCache(2, left_padding=left_padding)
+
+    actual = layer(inputs, cache=patched_cache)
+    expected = qwen3_5_patches.OriginalVlmQwen3_5GatedDeltaNetCall(
+        layer, inputs, cache=reference_cache
+    )
+    mx.eval(actual, expected)
+    assert max_abs_diff(actual, expected) == 0.0
+
+
+@pytest.mark.parametrize("vision_path", ["native_vlm", "vision_addon"])
+@pytest.mark.parametrize("projection_scale", [1.0, 0.01], ids=["ordinary", "small_qk"])
+def test_qwen3_5_vision_gated_delta_matches_upstream_across_decode(
+    vision_path, projection_scale, monkeypatch
 ):
-    calls = []
+    """Vision prefill/decode outputs and recurrent cache must match upstream."""
+    mx.random.seed(0)
+    config = make_vlm_text_config()
+    if vision_path == "native_vlm":
+        layer = vlm_qwen3_5_language.Qwen3_5DecoderLayer(config, layer_idx=0)
+    else:
+        layer = make_model(num_hidden_layers=1).language_model.model.layers[0]
 
-    def fake_original_call(self, inputs, **call_kwargs):
-        calls.append((self, inputs, call_kwargs))
-        return "original"
+    # Small Q/K projections expose normalization-epsilon differences.
+    layer.linear_attn.in_proj_qkv.weight *= projection_scale
+    reference_layer = vlm_qwen3_5_language.Qwen3_5DecoderLayer(config, layer_idx=0)
+    reference_layer.load_weights(tree_flatten(layer.parameters()))
+    layer.eval()
+    reference_layer.eval()
+    patched_cache = vlm_qwen3_5_language.ArraysCache(2)
+    reference_cache = vlm_qwen3_5_language.ArraysCache(2)
+    inputs = mx.random.normal((1, 5, config.hidden_size))
 
-    monkeypatch.setattr(
-        qwen3_5_patches,
-        "OriginalVlmQwen3_5GatedDeltaNetCall",
-        fake_original_call,
-    )
-
-    layer = _FakeVlmGatedDeltaNet()
-    inputs = mx.ones((1, seq_len, layer.hidden_size))
-
-    result = qwen3_5_patches._patched_vlm_qwen3_5_gated_delta_net_call(
-        layer,
-        inputs,
-        **kwargs,
-    )
-
-    assert result == "original"
-    assert calls == [
-        (
-            layer,
-            inputs,
-            {
-                "mask": None,
-                "cache": kwargs.get("cache"),
-            },
+    for step_inputs in (inputs[:, :3], inputs[:, 3:4], inputs[:, 4:]):
+        position_ids = mx.zeros((3, 1, step_inputs.shape[1]), dtype=mx.int32)
+        actual = layer(step_inputs, cache=patched_cache, position_ids=position_ids)
+        # Restore the real upstream computation for the reference, not a mock.
+        with monkeypatch.context() as reference_context:
+            reference_context.setattr(
+                vlm_qwen3_5_language.Qwen3_5GatedDeltaNet,
+                "__call__",
+                qwen3_5_patches.OriginalVlmQwen3_5GatedDeltaNetCall,
+            )
+            expected = reference_layer(
+                step_inputs, cache=reference_cache, position_ids=position_ids
+            )
+        mx.eval(actual, expected, patched_cache.state, reference_cache.state)
+        assert mx.allclose(actual, expected, rtol=1e-5, atol=1e-7).item(), (
+            f"Vision output mismatch (max diff {max_abs_diff(actual, expected):.6g})"
         )
-    ]
-
-
-def test_vlm_qwen3_5_gated_delta_ragged_cache_uses_original_vlm(monkeypatch):
-    calls = []
-
-    class CacheWithLengths(list):
-        lengths = mx.array([1])
-
-    def fake_original_call(self, inputs, **call_kwargs):
-        calls.append((self, inputs, call_kwargs))
-        return "ragged"
-
-    monkeypatch.setattr(
-        qwen3_5_patches,
-        "OriginalVlmQwen3_5GatedDeltaNetCall",
-        fake_original_call,
-    )
-
-    layer = _FakeVlmGatedDeltaNet()
-    inputs = mx.ones((1, 1, layer.hidden_size))
-    cache = CacheWithLengths([None, None])
-
-    result = qwen3_5_patches._patched_vlm_qwen3_5_gated_delta_net_call(
-        layer,
-        inputs,
-        cache=cache,
-    )
-
-    assert result == "ragged"
-    assert calls == [
-        (
-            layer,
-            inputs,
-            {
-                "mask": None,
-                "cache": cache,
-            },
-        )
-    ]
+        for actual_state, expected_state in zip(
+            patched_cache.state, reference_cache.state
+        ):
+            assert mx.allclose(
+                actual_state, expected_state, rtol=1e-5, atol=1e-8
+            ).item(), (
+                "Vision cache mismatch "
+                f"(max diff {max_abs_diff(actual_state, expected_state):.6g})"
+            )
 
 
 @pytest.mark.parametrize(
@@ -682,6 +666,26 @@ def test_vlm_qwen3_5_text_prefill_fast_path_matches_original_vlm():
     assert diff == 0.0, (
         f"VLM Qwen3.5 text prefill fast path changed logits (max diff {diff:.6f})."
     )
+
+
+def test_vlm_qwen3_5_text_fast_path_projects_only_kept_logits():
+    """The text fast path must honor logits_to_keep like mlx-vlm does."""
+    mx.random.seed(0)
+    language_model = vlm_qwen3_5_language.LanguageModel(make_vlm_text_config())
+    language_model._position_ids = None
+    language_model._rope_deltas = None
+    tokens = mx.array([[0, 1, 2, 3]])
+
+    full_logits = language_model(tokens, cache=make_prompt_cache(language_model))
+    kept_logits = language_model(
+        tokens, cache=make_prompt_cache(language_model), logits_to_keep=1
+    )
+    mx.eval(full_logits.logits, kept_logits.logits)
+
+    assert kept_logits.logits.shape == (1, 1, full_logits.logits.shape[-1])
+    assert mx.allclose(
+        kept_logits.logits, full_logits.logits[:, -1:], rtol=1e-5, atol=1e-5
+    ).item()
 
 
 def test_vlm_qwen3_5_text_mask_uses_original_vlm():

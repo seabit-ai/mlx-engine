@@ -32,6 +32,7 @@ from mlx_vlm.generate import (
     DEFAULT_COMPLETION_BATCH_SIZE,
     DEFAULT_MAX_TOKENS,
     DEFAULT_PREFILL_STEP_SIZE,
+    _is_batch_cache_entry,
     _left_pad_prompts,
     wired_limit,
 )
@@ -122,13 +123,29 @@ def _batch_single_cache(cache: list[Any]) -> list[Any]:
 
 def _is_scalar_prompt_cache(prompt_cache: list[Any]) -> bool:
     """Return True for ordinary one-request caches, not batch-aware caches."""
-    return any(not hasattr(cache, "filter") for cache in prompt_cache)
+    # Upstream's check also looks inside CacheList entries.
+    return not all(_is_batch_cache_entry(cache) for cache in prompt_cache)
 
 
 def _ensure_batch_cache(prompt_cache: list[Any]) -> list[Any]:
     if _is_scalar_prompt_cache(prompt_cache):
         return _batch_single_cache(prompt_cache)
     return prompt_cache
+
+
+def _extend_cache(cache_a, cache_b):
+    """mlx-vlm's _extend_cache, except a scalar cache is promoted by _batch_single_cache:
+    upstream's promotes with ``cls.merge``, which a QuantizedKVCache does not have."""
+    if not cache_a:
+        return cache_b
+    if not cache_b:
+        return cache_a
+    # Stay scalar for one row; promote only when another row actually joins.
+    cache_a = _ensure_batch_cache(cache_a)
+    cache_b = _ensure_batch_cache(cache_b)
+    for ca, cb in zip(cache_a, cache_b):
+        ca.extend(cb)
+    return cache_a
 
 
 def _sync_scalar_rope_deltas(model: nn.Module, prompt_cache: list[Any], rope_deltas):
@@ -157,23 +174,9 @@ def _clear_qwen3_5_text_rope_state(model: nn.Module, prompt_kwargs: dict) -> Non
     language_model._rope_deltas = None
 
 
-def _with_logits_to_keep(model: nn.Module, kwargs: dict) -> dict:
-    if getattr(model, "supports_logits_to_keep", False):
-        return {**kwargs, "logits_to_keep": 1}
-    return kwargs
-
-
-def _extend_cache(cache_a, cache_b):
-    if not cache_a:
-        return cache_b
-    if not cache_b:
-        return cache_a
-    # Stay scalar for one row; promote only when another row actually joins.
-    cache_a = _ensure_batch_cache(cache_a)
-    cache_b = _ensure_batch_cache(cache_b)
-    for ca, cb in zip(cache_a, cache_b):
-        ca.extend(cb)
-    return cache_a
+def _with_logits_to_keep(kwargs: dict) -> dict:
+    # mlx-vlm language models either use this hint or accept and ignore it.
+    return {**kwargs, "logits_to_keep": 1}
 
 
 def _normalize_rope_deltas(rope_deltas: Any) -> Any:
@@ -512,7 +515,7 @@ class GenerationBatch:
             # external/src/mlx-vlm/mlx_vlm/models/qwen3_5/language.py.
             fwd_kwargs["rope_deltas"] = self._rope_deltas
             _sync_scalar_rope_deltas(self.model, self.prompt_cache, self._rope_deltas)
-        fwd_kwargs = _with_logits_to_keep(self.model, fwd_kwargs)
+        fwd_kwargs = _with_logits_to_keep(fwd_kwargs)
         logits = self._forward_logits(inputs, fwd_kwargs)
 
         row_tokens = [row.tokens for row in self._rows]
@@ -566,6 +569,7 @@ class GenerationBatch:
         prefilled_count = len(prefilled)
 
         self._rows.extend(prefilled._rows)
+        # Stay scalar for one row; upstream promotes when another row joins.
         self.prompt_cache = _extend_cache(self.prompt_cache, prefilled.prompt_cache)
         next_top_logprobs_k = max(
             (row.top_logprobs for row in self._rows),
@@ -880,9 +884,7 @@ class _PromptPrefill:
 
     def prompt_step(self) -> int:
         n = self._next_prompt_step_size()
-        prompt_kwargs = _with_logits_to_keep(
-            self.model, self._prompt_kwargs_for_next(n)
-        )
+        prompt_kwargs = _with_logits_to_keep(self._prompt_kwargs_for_next(n))
         # Prompt kwargs with explicit MRoPE state belong to an image prompt; otherwise
         # this text-only chunk must not inherit state from the active decode batch.
         _clear_qwen3_5_text_rope_state(self.model, prompt_kwargs)
@@ -1084,9 +1086,7 @@ class _PromptPrefill:
 
     def generate(self, stop_criteria) -> tuple[GenerationBatch, list[Response]]:
         # This final prompt pass runs after active batched decode in the same tick.
-        prompt_kwargs = _with_logits_to_keep(
-            self.model, self._prompt_kwargs_for_final()
-        )
+        prompt_kwargs = _with_logits_to_keep(self._prompt_kwargs_for_final())
         dflash = self.drafter is not None and getattr(self.drafter, "is_dflash", False)
         if dflash:
             prompt_kwargs.update(self.drafter.capture_kwargs())

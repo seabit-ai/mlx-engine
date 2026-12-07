@@ -36,7 +36,7 @@ from mlx_lm.models.base import (
 from mlx_lm.models.gated_delta import gated_delta_update
 from mlx_lm.models.rope_utils import initialize_rope
 from mlx_lm.models.qwen3_next import Qwen3NextAttention
-from mlx_vlm.models.base import LanguageModelOutput
+from mlx_vlm.models.base import LanguageModelOutput, project_logits
 from mlx_engine.model_kit.batched_vision.kv_quant import verify_block_attention
 from mlx_vlm.models.qwen3_5 import language as vlm_qwen3_5_language
 from mlx_vlm.models.qwen3_5.language import (
@@ -95,13 +95,10 @@ def _vlm_qwen3_5_gated_delta_net_fast_path(
     cache: Optional[Any],
     use_kernel: bool | None = None,
 ) -> mx.array:
-    """Pre-target-verify Qwen3.5 GDN path for ordinary decode.
+    """Qwen3.5 GDN fast path for ordinary decode.
 
-    Upstream mlx-vlm added target-verification and ragged-batch helpers to this
-    layer. Those are needed for MTP/ragged server decode, but the decode-only
-    conv/projection helpers are slower for mlx-engine's common batch-size-one
-    path. This preserves the older plain path when no target-verify state is in
-    play.
+    Keep the plain conv/projection path for mlx-engine's common batch-size-one
+    decode, while leaving prefill and ragged caches to mlx-vlm.
     """
     B, S, _ = inputs.shape
 
@@ -148,9 +145,8 @@ def _vlm_qwen3_5_gated_delta_net_fast_path(
     state = cache[1] if cache else None
     if state is not None and state.shape[0] != B:
         state = None
-    inv_scale = k.shape[-1] ** -0.5
-    q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
-    k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+    # Share mlx-vlm's normalization so vision paths track its epsilon changes.
+    q, k = VlmQwen3_5GatedDeltaNet._normalize_qk(linear, q, k)
 
     out, state = gated_delta_update(
         q,
@@ -221,6 +217,7 @@ class PatchedDecoderLayer(DecoderLayer):
                 max_position_embeddings=args.max_position_embeddings,
                 base=rope_params["rope_theta"],
                 mrope_section=rope_params["mrope_section"],
+                rope_parameters=rope_params,
             )
 
     def __call__(
@@ -352,9 +349,7 @@ class PatchedDecoderLayer(DecoderLayer):
         state = cache[1] if cache else None
         if state is not None and state.shape[0] != B:
             state = None
-        inv_scale = k.shape[-1] ** -0.5
-        q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
-        k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+        q, k = VlmQwen3_5GatedDeltaNet._normalize_qk(linear, q, k)
 
         out, state = gated_delta_update(
             q,
@@ -711,10 +706,12 @@ def _patched_vlm_qwen3_5_language_model_call(
             inputs_embeds=inputs_embeds,
             position_ids=None,
         )
-        if self.args.tie_word_embeddings:
-            out = self.model.embed_tokens.as_linear(hidden)
-        else:
-            out = self.lm_head(hidden)
+        projection = (
+            self.model.embed_tokens.as_linear
+            if self.args.tie_word_embeddings
+            else self.lm_head
+        )
+        out = project_logits(hidden, projection, kwargs.get("logits_to_keep"))
         # return_hidden was dropped on this path (a restored text prompt takes it): the final-layer states, as
         # the original call returns them, for the context check and an MTP drafter's first round
         return LanguageModelOutput(

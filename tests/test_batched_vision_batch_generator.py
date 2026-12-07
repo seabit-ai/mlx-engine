@@ -2,10 +2,13 @@ import contextlib
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
+from mlx_vlm.models.cache import ArraysCache as VlmArraysCache
 from mlx_vlm.models.cache import (
     BatchKVCache,
     BatchRotatingKVCache,
+    CacheList,
     KVCache,
     RotatingKVCache,
 )
@@ -25,6 +28,32 @@ from mlx_engine.model_kit.batched_vision.prompt_cache.chunks import (
 )
 from mlx_engine.model_kit.batched_vision.prompt_cache.types import PromptImageSpan
 from mlx_engine.tool_runtime import Gemma4ReasoningGuardLogitsProcessor
+
+
+@pytest.mark.parametrize(
+    ("make_attention", "batch_type"),
+    [
+        (KVCache, BatchKVCache),
+        (lambda: RotatingKVCache(max_size=8, keep=0), BatchRotatingKVCache),
+    ],
+)
+def test_extend_cache_promotes_scalar_cache_lists(make_attention, batch_type):
+    def scalar_cache(length):
+        cache = CacheList(make_attention(), VlmArraysCache(1))
+        keys = mx.zeros((1, 2, length, 4))
+        cache[0].update_and_fetch(keys, keys)
+        cache[1][0] = mx.zeros((1, 3))
+        return [cache]
+
+    prompt_cache = scalar_cache(5)
+    assert batcher._is_scalar_prompt_cache(prompt_cache)
+
+    extended = batcher._extend_cache(prompt_cache, scalar_cache(3))
+
+    assert not batcher._is_scalar_prompt_cache(extended)
+    assert isinstance(extended[0][0], batch_type)
+    assert extended[0][0].keys.shape[0] == 2
+    assert extended[0][1][0].shape[0] == 2
 
 
 def _argmax_sampler(logprobs):
@@ -186,33 +215,48 @@ def test_batch_generator_uses_vlm_prompt_cache_factory():
     assert type(prompt_cache[0]) is KVCache
 
 
-def test_prefill_and_decode_honor_model_logits_to_keep(monkeypatch):
-    monkeypatch.setattr(
-        batcher,
-        "make_prompt_cache",
-        lambda _model: [_FakeBatchCache()],
-    )
-    model = _FakeModel()
-    model.supports_logits_to_keep = True
-    prompt_prefill = batcher._PromptPrefill(
-        model=model,
-        uid=1,
-        input_ids=[1, 2, 3],
-        max_tokens=1,
-        top_logprobs=0,
-        sampler=_argmax_sampler,
-        logits_processors=[],
-        inputs_embeds=mx.zeros((1, 3, 2), dtype=mx.float32),
-        prompt_kwargs={},
-        prefix_cache_save_state=_prefix_cache_save_states(1)[0],
+def test_prefill_and_decode_pass_logits_to_keep():
+    """Every prefill and decode forward passes the logits_to_keep hint."""
+
+    class TrailingLogitsModel(nn.Module):
+        def __call__(self, input_ids, *, logits_to_keep, **kwargs):
+            batch_size, sequence_length = input_ids.shape
+            return SimpleNamespace(
+                logits=_bump(
+                    _logits(batch_size, min(sequence_length, logits_to_keep)), 3
+                )
+            )
+
+    generator = BatchGenerator(
+        model=TrailingLogitsModel(),
+        stop_criteria=lambda _token: False,
+        max_tokens=2,
         prefill_step_size=2,
     )
+    responses = []
+    try:
+        generator.insert(
+            [1, 2, 3],
+            inputs_embeds=mx.zeros((1, 3, 2), dtype=mx.float32),
+            sampler=_argmax_sampler,
+            logits_processors=[],
+            prompt_kwargs={},
+            prefix_cache_chunks=[],
+            image_spans=[],
+            cache=[KVCache()],
+            all_tokens=[],
+            next_prefix_cache_chunk_idx=0,
+        )
+        for _ in range(6):
+            _, generated = generator.next()
+            responses.extend(generated)
+            if len(responses) > 0 and responses[-1].finish_reason is not None:
+                break
+    finally:
+        generator.close()
 
-    assert prompt_prefill.prompt_step() == 2
-    generation_batch, _ = prompt_prefill.generate(lambda _token: False)
-    generation_batch.next()
-
-    assert [call["logits_to_keep"] for call in model.calls] == [1, 1, 1]
+    assert [response.token for response in responses] == [3, 3]
+    assert responses[-1].finish_reason == "length"
 
 
 def test_prompt_prefill_materializes_decode_boundary(monkeypatch):

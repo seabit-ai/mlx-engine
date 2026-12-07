@@ -24,6 +24,7 @@ larger-memory Macs and is not reduced to force a larger minimum context.
 
 import gc
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -58,6 +59,7 @@ _SUPPORTED_CACHE_TYPES = {
     "QuantizedKVCache",
     "RotatingKVCache",
     "ArraysCache",
+    "QSAKVCache",
 }
 
 
@@ -569,6 +571,10 @@ def _probe_cache_fit_profile(
 
         if cache_type in ("KVCache", "QuantizedKVCache"):
             full_kv_bytes_per_token += cache.nbytes // kv_token_capacity(cache)
+            cache_allocation_steps.add(cache.step)
+        elif cache_type == "QSAKVCache":
+            memory = cache.memory_profile(cache.offset)
+            full_kv_bytes_per_token += math.ceil(memory.bytes_per_token)
             cache_allocation_steps.add(cache.step)
         elif cache_type == "RotatingKVCache":
             if cache.keep != 0:
