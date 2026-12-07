@@ -169,3 +169,19 @@ def test_the_plain_lm_head_is_preferred_to_the_exact_verifier_projection():
     capped = SimpleNamespace(args=SimpleNamespace(final_logit_softcapping=30.0), lm_head=head,
                              speculative_logits_from_hidden=own)
     assert projection_for(capped) is own    # a softcap is part of the logits: the model's own method applies it
+
+
+def test_a_model_with_several_hidden_streams_is_mixed_down_before_the_head():
+    """Qwen4 hands back hc_count streams side by side; its own mixer comes before the head."""
+    from types import SimpleNamespace
+    from mlx_engine.model_kit.batched_vision.context_check import projection_for
+
+    seen = []
+    model = SimpleNamespace(
+        args=SimpleNamespace(hc_count=4, tie_word_embeddings=False),
+        lm_head=lambda hidden: seen.append(("head", hidden)) or "logits",
+        _mtp_logits_hidden=lambda hidden: seen.append(("mix", hidden)) or "mixed",
+    )
+    assert projection_for(model)("wide") == "logits"
+    assert seen == [("mix", "wide"), ("head", "mixed")]
+

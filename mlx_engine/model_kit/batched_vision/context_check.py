@@ -97,6 +97,16 @@ def projection_for(model: Any) -> Optional[Callable[[mx.array], mx.array]]:
     2026-09-26-context-check exp01). Models that post-process logits (a softcap) keep their own method."""
     args = getattr(model, "args", None)
     softcap = getattr(args, "final_logit_softcapping", None)
+    mix = getattr(model, "_mtp_logits_hidden", None)
+    if (getattr(args, "hc_count", None) or 1) > 1 and callable(mix):
+        # Qwen4: return_hidden gives the hyper-connection state, hc_count streams side by side (8192 wide on the
+        # 35B); the model's own mixer folds it to hidden_size before the head. Without it the head raises on shape.
+        head = projection_for_single_stream(model, args, softcap)
+        return (lambda hidden: head(mix(hidden))) if head is not None else None
+    return projection_for_single_stream(model, args, softcap)
+
+
+def projection_for_single_stream(model: Any, args: Any, softcap: Any) -> Optional[Callable[[mx.array], mx.array]]:
     if not softcap:
         if getattr(args, "tie_word_embeddings", False) and hasattr(getattr(model, "model", None), "embed_tokens"):
             return model.model.embed_tokens.as_linear
