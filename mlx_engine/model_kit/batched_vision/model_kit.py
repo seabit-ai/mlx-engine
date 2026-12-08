@@ -554,6 +554,15 @@ class BatchedVisionModelKit:
             request.rqueue.put(error)
             return
 
+        if restored is not None and restored.finish is not None:
+            finish, restored.finish = restored.finish, None
+            try:
+                finished = finish()
+            except Exception:
+                logger.warning("Going back in the held prompt cache failed.", exc_info=True)
+                finished = False
+            if not finished:
+                restored = None
         if restored is not None and RESTORED_CACHE_HOOK is not None:
             RESTORED_CACHE_HOOK(restored)
         if restored is not None and _restore_splits_gemma4_image_span(
@@ -749,6 +758,7 @@ class BatchedVisionModelKit:
                 image_spans=result.image_spans,
                 prompt_cache=response.prompt_cache,
                 rope_deltas=response.rope_deltas,
+                prompt_end_state=getattr(response, "prompt_end_state", None),
             )
 
     def _fail_all_requests(self, error: Exception) -> None:

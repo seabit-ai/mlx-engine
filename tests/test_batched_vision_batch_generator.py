@@ -1336,10 +1336,12 @@ def test_batch_generator_state_cache_lands_on_reusable_tail_boundary(monkeypatch
 
         generator.next()
         generator.next()
+        generator.next()
     finally:
         generator.close()
 
-    assert [len(call["input_ids"][0]) for call in model.calls] == [1792, 3]
+    # ... and the final call is one token, so the state before it can be kept (PromptEndState)
+    assert [len(call["input_ids"][0]) for call in model.calls] == [1792, 2, 1]
     assert [
         (start_chunk_idx, end_chunk_idx, snapshot_len)
         for _, _, start_chunk_idx, end_chunk_idx, snapshot_len in snapshots

@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from threading import Lock
 from typing import Any, Callable
 
+import mlx.core as mx
+
 from mlx_engine.model_kit.batched_vision.prompt_cache.image_spans import (
     image_safe_common_prefix_len,
 )
@@ -31,6 +33,70 @@ def _trim_prompt_cache(prompt_cache: list[Any], num_tokens: int) -> int:
 
 
 @dataclass
+class PromptEndState:
+    """The layers that cannot be trimmed, as they were one token before the end of the prompt.
+    A follow-up that re-renders the last answer differently from how it was generated (a client
+    that does not send the reasoning back) can then go back there in memory: trim the attention
+    caches, put these states in. Without it the whole held cache is dropped for the disk
+    checkpoint (lmk research 2026-12-07-qwen4-spike, exp24 / Q4-034). One token before the end,
+    not the end: Qwen3.x opens thinking with "<think>\n" and writes a past turn without reasoning
+    as "<think>\n\n</think>", so the last prompt token itself differs (exp26)."""
+
+    token_count: int                 # tokens in the cache when the states were taken
+    states: dict[int, list[Any]]     # layer index -> that layer's ArraysCache slots
+
+
+def capture_prompt_end_state(prompt_cache: list[Any], token_count: int) -> PromptEndState | None:
+    """None when there is nothing to keep (every layer trims) or a layer that neither trims nor is
+    a plain one-row ArraysCache (its state is not ours to copy)."""
+    states: dict[int, list[Any]] = {}
+    for index, cache in enumerate(prompt_cache):
+        is_trimmable = getattr(cache, "is_trimmable", None)
+        if not callable(is_trimmable):
+            return None
+        if is_trimmable():
+            continue
+        if not _is_plain_arrays_cache(cache):
+            return None
+        states[index] = list(cache.cache)   # the slots are replaced, never written in place
+    return PromptEndState(token_count=token_count, states=states) if states else None
+
+
+def _is_plain_arrays_cache(cache: Any) -> bool:
+    return (
+        type(cache).__name__ == "ArraysCache"
+        and getattr(cache, "left_padding", None) is None
+        and getattr(cache, "lengths", None) is None
+        and not getattr(cache, "is_speculating", False)
+    )
+
+
+def _can_rewind_to_prompt_end(prompt_cache: list[Any], state: PromptEndState) -> bool:
+    untrimmable = {i for i, cache in enumerate(prompt_cache) if not cache.is_trimmable()}
+    return (
+        untrimmable == set(state.states)
+        and all(_is_plain_arrays_cache(prompt_cache[i]) for i in untrimmable)
+        and all(len(prompt_cache[i].cache) == len(slots) for i, slots in state.states.items())
+    )
+
+
+def _rewind_to_prompt_end(prompt_cache: list[Any], state: PromptEndState, trim_count: int) -> bool:
+    """Bring a finished request's cache back to where its PromptEndState was taken. Generation
+    thread only: the held cache has arrays that thread has not evaluated yet and a trim adds lazy
+    slices (Qwen4's indexer keys); either evaluated on another thread is "There is no
+    Stream(gpu, N) in current thread". False = the cache is no longer usable."""
+    if not _can_rewind_to_prompt_end(prompt_cache, state):
+        return False
+    for index, cache in enumerate(prompt_cache):
+        if index not in state.states and cache.trim(trim_count) != trim_count:
+            return False
+    for index, slots in state.states.items():
+        prompt_cache[index].cache = list(slots)
+    mx.eval([cache.state for cache in prompt_cache])
+    return True
+
+
+@dataclass
 class RestoredPromptCache:
     """Prompt cache restored from hot memory or disk for request insertion."""
 
@@ -39,6 +105,9 @@ class RestoredPromptCache:
     rope_deltas: Any | None
     source: str = "disk"        # "hot" / "disk": where the prefix came from (lmk context check)
     trimmed_tokens: int = 0     # hot: tokens cut off the end of the held cache to fit this prompt
+    # hot: what is left to do on the generation thread before the cache is used (going back to
+    # the PromptEndState). False = it did not work, read the prompt without a cache.
+    finish: Callable[[], bool] | None = None
 
 
 @dataclass
@@ -49,6 +118,7 @@ class _HotPromptCacheEntry:
     image_spans: list[PromptImageSpan]
     prompt_cache: list[Any]
     rope_deltas: Any | None
+    prompt_end_state: PromptEndState | None = None
 
 
 @dataclass
@@ -57,6 +127,7 @@ class _HotRestoreCandidate:
 
     entry: _HotPromptCacheEntry
     cached_prefix_len: int
+    rewind: bool = False   # serve the end of the entry's prompt through its PromptEndState
 
 
 class VlmPromptCacheCoordinator:
@@ -231,6 +302,21 @@ class VlmPromptCacheCoordinator:
         if target_prefix_len <= 0:
             return None
 
+        end_state = entry.prompt_end_state
+        if (
+            end_state is not None
+            and target_prefix_len < len(entry.prompt_input_ids)
+            and target_prefix_len >= end_state.token_count
+            and not all(cache.is_trimmable() for cache in entry.prompt_cache)
+        ):
+            # the prompts part ways after the end of the held prompt (in what was generated):
+            # that end is as far as the layers that cannot trim can go back
+            return _HotRestoreCandidate(
+                entry=entry,
+                cached_prefix_len=end_state.token_count,
+                rewind=True,
+            )
+
         return _HotRestoreCandidate(
             entry=entry,
             cached_prefix_len=target_prefix_len,
@@ -242,7 +328,13 @@ class VlmPromptCacheCoordinator:
     ) -> RestoredPromptCache | None:
         entry = plan.entry
         trim_count = len(entry.prompt_input_ids) - plan.cached_prefix_len
-        if trim_count > 0:
+        finish = None
+        if plan.rewind:
+            end_state = entry.prompt_end_state
+            if not _can_rewind_to_prompt_end(entry.prompt_cache, end_state):
+                return None
+            finish = lambda: _rewind_to_prompt_end(entry.prompt_cache, end_state, trim_count)  # noqa: E731
+        elif trim_count > 0:
             trimmed = _trim_prompt_cache(entry.prompt_cache, trim_count)
             if trimmed != trim_count:
                 return None
@@ -253,6 +345,7 @@ class VlmPromptCacheCoordinator:
             rope_deltas=None if trim_count > 0 else entry.rope_deltas,
             source="hot",
             trimmed_tokens=max(0, trim_count),
+            finish=finish,
         )
 
     def _load_disk_restore_plan(
@@ -323,6 +416,7 @@ class VlmPromptCacheCoordinator:
         image_spans: list[PromptImageSpan],
         prompt_cache: list[Any],
         rope_deltas: Any | None,
+        prompt_end_state: PromptEndState | None = None,
     ) -> None:
         """Keep exactly one completed cache hot for the next likely follow-up."""
         with self._hot_entry_lock:
@@ -331,6 +425,7 @@ class VlmPromptCacheCoordinator:
                 image_spans=list(image_spans),
                 prompt_cache=prompt_cache,
                 rope_deltas=rope_deltas,
+                prompt_end_state=prompt_end_state,
             )
 
     def clear_hot_prompt_cache(self) -> None:

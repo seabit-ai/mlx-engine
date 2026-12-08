@@ -14,6 +14,9 @@ import mlx.nn as nn
 from mlx_engine.model_kit.batched_vision.prompt_cache.chunks import (
     extend_prefix_cache_chunks,
 )
+from mlx_engine.model_kit.batched_vision.prompt_cache.coordinator import (
+    capture_prompt_end_state,
+)
 from mlx_engine.model_kit.batched_vision.prompt_cache.types import (
     DEFAULT_PREFIX_CHUNK_SIZE,
     PromptImageSpan,
@@ -68,6 +71,7 @@ class _PrefixCacheSaveState:
     next_chunk_idx: int
     image_spans: list[PromptImageSpan]
     callback: PromptCacheSaveCallback | None
+    prompt_end_state: Any | None = None   # PromptEndState, taken when the prompt has been read (coordinator)
 
 
 @dataclass
@@ -390,6 +394,7 @@ class GenerationBatch:
         prompt_cache: Optional[list[Any]] = None
         all_tokens: Optional[list[int]] = None
         rope_deltas: Any | None = None
+        prompt_end_state: Any | None = None
 
     def __init__(
         self,
@@ -768,6 +773,7 @@ class GenerationBatch:
                     prompt_cache=self.extract_cache(i) if finish_reason else None,
                     all_tokens=list(row.tokens) if finish_reason else None,
                     rope_deltas=self.extract_rope_deltas(i) if finish_reason else None,
+                    prompt_end_state=row.prefix_cache_save_state.prompt_end_state if finish_reason else None,
                 )
             )
 
@@ -975,6 +981,16 @@ class _PromptPrefill:
             if target_prefix_len > self._processed_prefix_len:
                 next_step = target_prefix_len - self._processed_prefix_len
 
+        if (
+            next_step == 0
+            and remaining_tokens > 1
+            and any(type(cache).__name__ == "ArraysCache" for cache in self.prompt_cache)
+        ):
+            # Leave exactly one token for the final call, so the state before it can be kept
+            # (PromptEndState): recurrent layers cannot go back, and the last prompt token is
+            # the one a template rewrites when the turn becomes history.
+            next_step = remaining_tokens - 1
+
         # Segment ends change the preferred step; they are not valid split points
         # inside Gemma 4's bidirectional image attention. The current image
         # processor caps a run at 280 soft tokens, so even the worst 1,024 -> 512
@@ -1098,6 +1114,11 @@ class _PromptPrefill:
         if added_hidden:
             prompt_kwargs["return_hidden"] = True
         _clear_qwen3_5_text_rope_state(self.model, prompt_kwargs)
+        # before the last call: with recurrent layers that is one token before the prompt's end
+        # (_next_prompt_step_size), where a follow-up can pick the conversation up again
+        self._prefix_cache_save_state.prompt_end_state = capture_prompt_end_state(
+            self.prompt_cache, self._processed_prefix_len
+        )
         try:
             output = self.model(
                 self._input_ids,

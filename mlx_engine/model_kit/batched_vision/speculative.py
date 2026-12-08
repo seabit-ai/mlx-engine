@@ -646,6 +646,7 @@ class SpeculativeGenerationBatch(GenerationBatch):
             prompt_cache=self.extract_cache(idx) if finish_reason else None,
             all_tokens=row.tokens[:-1] if finish_reason else None,
             rope_deltas=self.extract_rope_deltas(idx) if finish_reason else None,
+            prompt_end_state=row.prefix_cache_save_state.prompt_end_state if finish_reason else None,
         )
 
     def _emit_pending(self) -> list[GenerationBatch.Response]:
