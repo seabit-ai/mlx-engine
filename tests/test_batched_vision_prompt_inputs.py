@@ -497,3 +497,68 @@ def test_slice_prompt_kwargs_slices_packed_deepstack_embeds_by_visual_token():
         packed_a[1:3].tolist(),
         packed_b[1:3].tolist(),
     ]
+
+
+
+class _MarkerTokenizer:
+    """10 is the control marker "<|s|>"; 1, 2, 3 are the plain pieces "<|", "s", "|>"; 20 is the image token."""
+
+    added_tokens_encoder = {"<|s|>": 10, "<img>": 20, "<frame>": 21}
+    _text = {1: "<|", 2: "s", 3: "|>", 5: "a", 6: "b", 10: "<|s|>", 20: "<img>", 21: "<frame>"}
+
+    def decode(self, tokens, **kwargs):
+        return "".join(self._text[t] for t in tokens)
+
+
+def _prepare_with_processor_ids(monkeypatch, prompt_tokens, processed, **extra):
+    monkeypatch.setattr(prompt_inputs_module, "convert_to_pil", lambda images: [_FakeImage(b"a")])
+    monkeypatch.setattr(
+        prompt_inputs_module.mlx_vlm,
+        "prepare_inputs",
+        lambda **kwargs: {"input_ids": mx.array([processed]), **extra},
+    )
+    return prepare_prompt_inputs(
+        prompt_tokens=prompt_tokens,
+        images_b64=["image"],
+        tokenizer=_MarkerTokenizer(),
+        processor=object(),
+        config={"image_token_index": 20},
+    )
+
+
+def test_marker_text_spelled_in_pieces_survives_the_processor_round_trip(monkeypatch):
+    # the request: marker, image, "a", the marker spelled as text, "b", marker
+    prompt_tokens = [10, 20, 5, 1, 2, 3, 6, 10]
+    # the processor: frames and expands the image, and makes a control token of the spelled marker
+    processed = [10, 21, 20, 20, 20, 21, 5, 10, 6, 10]
+    prepared = _prepare_with_processor_ids(
+        monkeypatch,
+        prompt_tokens,
+        processed,
+        attention_mask=mx.ones((1, 10), dtype=mx.int32),
+        token_type_ids=mx.array([[0, 0, 1, 1, 1, 0, 0, 0, 0, 0]]),
+        pixel_values=mx.zeros((1, 3, 2, 2)),
+    )
+
+    assert prepared.prompt_input_ids == [10, 21, 20, 20, 20, 21, 5, 1, 2, 3, 6, 10]
+    assert prepared.raw_inputs["input_ids"].tolist() == [prepared.prompt_input_ids]
+    assert prepared.raw_inputs["attention_mask"].shape == (1, 12)
+    assert prepared.raw_inputs["token_type_ids"].tolist() == [[0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]]
+    assert prepared.raw_inputs["pixel_values"].shape == (1, 3, 2, 2)
+    assert prepared.image_spans == [PromptImageSpan(2, 5, prepared.image_spans[0].image_hash)]
+
+
+def test_a_prompt_without_spelled_markers_keeps_the_processor_tokens(monkeypatch):
+    processed = [10, 21, 20, 20, 21, 5, 6, 10]
+    prepared = _prepare_with_processor_ids(monkeypatch, [10, 20, 5, 6, 10], processed)
+
+    assert prepared.prompt_input_ids == processed
+
+
+def test_tokens_that_cannot_be_lined_up_keep_the_processor_tokens(monkeypatch):
+    # the processor changed a plain token (5 -> 6): not one of the two expected differences
+    processed = [10, 20, 20, 6, 10, 6, 10]
+    prepared = _prepare_with_processor_ids(monkeypatch, [10, 20, 5, 1, 2, 3, 6, 10], processed)
+
+    assert prepared.prompt_input_ids == processed
+

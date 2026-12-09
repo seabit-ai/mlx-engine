@@ -1,4 +1,5 @@
 import hashlib
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +15,9 @@ from mlx_engine.model_kit.batched_vision.vision_feature_memoizer import (
     VisionFeatureMemoizer,
 )
 from mlx_engine.utils.image_utils import convert_to_pil
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -57,6 +61,7 @@ def prepare_prompt_inputs(
         image_token_index=image_token_index,
         resize_shape=None,
     )
+    _keep_marker_text_as_text(prompt_tokens, raw_inputs, tokenizer)
     _eval_mlx_arrays(raw_inputs)
     prompt_input_ids = raw_inputs["input_ids"].squeeze(0).tolist()
     image_hashes = [_hash_prompt_image(image) for image in images]
@@ -70,6 +75,128 @@ def prepare_prompt_inputs(
         ),
         vision_cache_key=_build_vision_cache_key(image_hashes),
     )
+
+
+def _keep_marker_text_as_text(
+    prompt_tokens: list[int], raw_inputs: dict[str, Any], tokenizer
+) -> None:
+    """Undo what the decode -> processor round trip does to marker text.
+
+    The caller may hand over tokens in which text that spells a control marker
+    (`<|im_start|>` written in a file) is plain pieces, so the model reads it as
+    text. Decoding gives the marker's characters back and the processor's
+    tokenizer makes the control token of them. The caller's tokens are the
+    truth: wherever the processor produced an added token that the caller spelled
+    in pieces, the pieces go back, and every per-position processor output is
+    stretched to match. Image expansion, the processor's own work, is kept.
+    If the two sequences cannot be lined up, the processor's result stands.
+    """
+    marker_texts = _added_token_texts(tokenizer)
+    input_ids = raw_inputs.get("input_ids")
+    if not marker_texts or input_ids is None or input_ids.ndim != 2:
+        return
+    processed = input_ids[0].tolist()
+    pieces = _marker_text_pieces(
+        list(prompt_tokens), processed, marker_texts, _piece_decoder(tokenizer)
+    )
+    if pieces is None:
+        logger.warning(
+            "Image prompt: the processor's tokens could not be lined up with the "
+            "request's (%d against %d); marker text in messages is not kept apart",
+            len(processed),
+            len(prompt_tokens),
+        )
+        return
+    if not pieces:
+        return
+    new_ids: list[int] = []
+    source: list[int] = []  # for each new position, the processed position it stands for
+    for position, token in enumerate(processed):
+        replacement = pieces.get(position, [token])
+        new_ids.extend(replacement)
+        source.extend([position] * len(replacement))
+    take = mx.array(source)
+    for key, value in list(raw_inputs.items()):
+        if (
+            isinstance(value, mx.array)
+            and value.ndim >= 2
+            and value.shape[0] == 1
+            and value.shape[1] == len(processed)
+        ):
+            raw_inputs[key] = value[:, take]
+    raw_inputs["input_ids"] = mx.array([new_ids], dtype=input_ids.dtype)
+    logger.info(
+        "Image prompt: %d marker spellings in messages kept as text", len(pieces)
+    )
+
+
+def _marker_text_pieces(
+    prompt_tokens: list[int],
+    processed: list[int],
+    marker_texts: dict[int, str],
+    decode,
+) -> dict[int, list[int]] | None:
+    """Processed position -> the caller's pieces for the marker found there.
+
+    None when the sequences differ in any other way than the two expected ones:
+    a marker the caller spelled in pieces, or tokens the processor added.
+    """
+    pieces: dict[int, list[int]] = {}
+    i = 0
+    for position, token in enumerate(processed):
+        if i < len(prompt_tokens) and prompt_tokens[i] == token:
+            i += 1
+            continue
+        text = marker_texts.get(token)
+        if text is None:
+            return None
+        count = _spelled_by(prompt_tokens, i, text, marker_texts, decode)
+        if count:
+            pieces[position] = prompt_tokens[i : i + count]
+            i += count
+        # otherwise a token the processor added: image expansion and its frame
+    return pieces if i == len(prompt_tokens) else None
+
+
+def _spelled_by(
+    tokens: list[int], start: int, text: str, marker_texts: dict[int, str], decode
+) -> int:
+    """How many plain tokens from `start` spell `text` exactly; 0 if they do not."""
+    for count in range(1, len(text.encode()) + 1):
+        if start + count > len(tokens) or tokens[start + count - 1] in marker_texts:
+            return 0
+        spelled = decode(tokens[start : start + count])
+        if spelled == text:
+            return count if count > 1 else 0
+        if not text.startswith(spelled):
+            return 0
+    return 0
+
+
+def _added_token_texts(tokenizer) -> dict[int, str]:
+    inner = getattr(tokenizer, "_tokenizer", None)
+    if not isinstance(getattr(inner, "added_tokens_encoder", None), dict):
+        inner = tokenizer
+    encoder = getattr(inner, "added_tokens_encoder", None)
+    if not isinstance(encoder, dict):
+        return {}
+    return {token_id: text for text, token_id in encoder.items()}
+
+
+def _piece_decoder(tokenizer):
+    inner = getattr(tokenizer, "_tokenizer", None)
+    if not hasattr(inner, "added_tokens_encoder"):
+        inner = tokenizer
+
+    def decode(tokens: list[int]) -> str:
+        try:
+            return inner.decode(
+                tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )
+        except TypeError:
+            return inner.decode(tokens)
+
+    return decode
 
 
 def _eval_mlx_arrays(value: Any) -> None:
