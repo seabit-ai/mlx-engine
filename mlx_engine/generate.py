@@ -365,6 +365,28 @@ def load_draft_model(
     model_kit.load_draft_model(path)
 
 
+def load_control_vector(
+    model_kit: LoadedModelKit,
+    path: str | Path,
+    *,
+    scale: float,
+    first_layer: int,
+    last_layer: int,
+):
+    """Project the file's per-layer directions out of the model's streams after layers
+    first_layer..last_layer (0-based) on every later forward. Call before the first request.
+    Raises ControlVectorError (unreadable file) or ControlVectorMismatch (this model cannot take it)."""
+    from mlx_engine.model_kit.batched_vision import control_vector
+
+    return control_vector.install(
+        model_kit.model,
+        control_vector.read_control_vector(path),
+        scale=scale,
+        first_layer=first_layer,
+        last_layer=last_layer,
+    )
+
+
 def is_draft_model_compatible(
     model_kit: LoadedModelKit,
     path: str | Path,
